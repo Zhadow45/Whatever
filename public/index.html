@@ -1,0 +1,191 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Live teeth reviewer</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--berry:#8f1740;--sun:#ffd23f;--ink:#2a0c18;--pink:#ffdfe6}
+*{box-sizing:border-box;min-width:0}body{margin:0;background:#1d0a12;color:#fff;font:17px/1.45 "Familjen Grotesk","Segoe UI",system-ui,sans-serif}
+body.lit{background:#fff;color:var(--ink)}
+.w{max-width:900px;margin:auto;padding:14px}h1{font-size:34px;line-height:1.08;margin:8px 0}h2{font-size:25px;line-height:1.15;margin:26px 0 8px}h3{margin:0 0 4px;font-size:18px}p{margin:0 0 12px;max-width:65ch}
+button,.btn{font-family:inherit;font-size:16px;font-weight:600;line-height:1.2;min-height:46px;padding:10px 16px;border:2px solid currentColor;border-radius:10px;background:none;color:inherit;cursor:pointer;display:inline-grid;place-items:center}
+.go{background:var(--sun);color:var(--ink);border-color:var(--sun)}button[aria-pressed=true]{background:var(--pink);color:var(--ink)}
+:focus-visible,.btn:focus-within{outline:3px solid var(--sun);outline-offset:2px}
+.bar{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}[hidden]{display:none!important}
+#stage{position:relative;background:#000;border-radius:14px;overflow:hidden}#view{display:block;width:100%;max-height:62vh;object-fit:contain}
+#coach{background:var(--sun);color:var(--ink);padding:12px 14px;font-weight:700;font-size:21px;line-height:1.2;min-height:76px;display:flex;align-items:center}
+#steps{display:flex;gap:5px;margin:10px 0}#steps i{flex:1;height:8px;border-radius:4px;background:#8886;overflow:hidden}#steps i b{display:block;height:100%;width:0;background:var(--sun)}body.lit #steps i b{background:var(--berry)}
+#checks{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:15px;margin:8px 0}
+#lens{display:block;width:100%;border-radius:14px;background:#000;margin-top:10px}
+.s{font-size:14.5px;opacity:.85}.find{background:var(--pink);color:var(--ink);padding:14px;border-radius:12px;margin:10px 0}.find p{margin:0 0 4px}
+.shots{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}.shots canvas{width:100%;border-radius:10px;display:block}.shots button{margin-top:6px}
+input[type=file]{position:absolute;opacity:0;width:1px;height:1px}
+</style></head><body><div class="w">
+<section id="intro"><h1>Live teeth reviewer</h1><p>Show your teeth to the camera. It tracks your mouth, draws on your teeth, and talks you through five angles. Then it reviews what it saw.</p>
+<p>Wipe the lens, face a window or lamp, and take off anything covering your mouth.</p>
+<div class="bar"><button class="go" id="start">Start camera</button><label class="btn">Use a photo or video<input type="file" id="file" accept="image/*,video/*"></label></div>
+<p id="err" role="alert" style="margin-top:14px;font-weight:700"></p>
+<p class="s">Your camera feed stays on this device. The page only downloads the face tracker, so it needs internet. It can't diagnose anything. Only a dentist can confirm what it points out.</p></section>
+<section id="live" hidden><div id="stage"><canvas id="view"></canvas><div id="coach" aria-live="polite">Loading the face tracker…</div></div>
+<div id="steps"></div><div id="checks"></div>
+<div class="bar"><button id="skip">Skip this angle</button><button id="mode">Show: color map</button><button id="light" aria-pressed="false">Screen light</button><button id="voice" aria-pressed="true">Voice</button><button id="flip">Switch camera</button><button id="wht">Set white</button><button id="stop">Finish now</button></div>
+<canvas id="lens" width="720" height="400"></canvas><p class="s" id="key" style="margin-top:8px"></p></section>
+<section id="out" hidden></section></div>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4.1633559619/face_mesh.js" crossorigin="anonymous"></script>
+<script>{
+const $=i=>document.getElementById(i),RW=360,RH=200,N=14;
+const UP=[78,191,80,81,82,13,312,311,310,415,308],LO=[324,318,402,317,14,87,178,88,95];
+const STEPS=[{n:'Front',t:'Look straight at the camera and smile wide'},{n:'Right side',t:'Turn your head to your left, still smiling',yaw:1},{n:'Left side',t:'Turn your head to your right, still smiling',yaw:-1},{n:'Chin up',t:'Face forward and lift your chin',pit:1},{n:'Chin down',t:'Tuck your chin and pull your lower lip down',pit:-1}];
+const MODES=['color map','outline','zones'];
+const st={on:false,busy:false,step:0,good:0,data:[],mode:0,voice:true,face:'user',lm:null,base:null,sharp:0,gain:[1,1,1],photo:false,pick:false,run:0};
+let src=null,W=0,H=0,stream=null,mesh=null,video=null,said='',saidAt=0,coachAt=0,coachT='',rafT=0;
+const view=$('view'),vx=view.getContext('2d'),lens=$('lens'),lx=lens.getContext('2d');
+const mk=(w,h)=>{const c=document.createElement('canvas');c.width=w;c.height=h;return c};
+const rect=mk(RW,RH),rx=rect.getContext('2d',{willReadFrequently:true}),pc=mk(RW,RH),px=pc.getContext('2d',{willReadFrequently:true}),ov=mk(RW,RH),ox=ov.getContext('2d');
+const lin=new Float32Array(256).map((_,i)=>{i/=255;return i<=.04045?i/12.92:((i+.055)/1.055)**2.4});
+const f3=t=>t>.008856?Math.cbrt(t):7.787*t+16/116;
+const med=a=>{if(!a.length)return NaN;const s=Float32Array.from(a).sort();return s[s.length>>1]};
+const err=t=>{$('err').textContent=t};
+
+function speak(t){if(!st.voice||!window.speechSynthesis)return;const n=performance.now();if(t===said&&n-saidAt<9000||n-saidAt<2600)return;said=t;saidAt=n;speechSynthesis.cancel();speechSynthesis.speak(new SpeechSynthesisUtterance(t))}
+function coach(t,now){const n=performance.now();if(t===coachT){speak(t);return}if(!now&&n-coachAt<700)return;coachT=t;coachAt=n;$('coach').textContent=t;if(now)saidAt=0;speak(t)}
+
+async function loadMesh(){if(st.ready)return;if(!window.FaceMesh)throw Error('The face tracker did not load. Check your internet connection and reload.');
+ mesh=new FaceMesh({locateFile:f=>'https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4.1633559619/'+f});
+ mesh.setOptions({maxNumFaces:1,refineLandmarks:true,minDetectionConfidence:.5,minTrackingConfidence:.5});
+ mesh.onResults(r=>{st.lm=r.multiFaceLandmarks&&r.multiFaceLandmarks[0]||null});await mesh.initialize();st.ready=true}
+
+async function openCam(){if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw Error('This browser blocks the camera for a page opened this way. Open it in Chrome or Edge on a computer, or from an https address on a phone.');
+ if(stream)stream.getTracks().forEach(t=>t.stop());
+ stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:st.face,width:{ideal:1920},height:{ideal:1080}}});
+ const v=video||document.createElement('video');video=v;v.playsInline=true;v.muted=true;v.removeAttribute('src');v.srcObject=stream;await v.play();src=v;st.photo=false;size()}
+function size(){const w=src.videoWidth||src.width,h=src.videoHeight||src.height;if(w&&(w!==W||h!==H||view.width!==w)){W=w;H=h;view.width=W;view.height=H}}
+function fresh(i){st.step=i;st.good=0;st.sharp=0;st.data[i]=null;coachT=''}
+function begin(){$('intro').hidden=true;$('out').hidden=true;$('live').hidden=false;$('flip').hidden=$('wht').hidden=st.photo;
+ $('steps').innerHTML=list().map(s=>`<i title="${s.n}"><b></b></i>`).join('');keyText();st.on=true;loop(++st.run)}
+const list=()=>st.photo?STEPS.slice(0,1):STEPS;
+function explain(e){return e.name==='NotAllowedError'?'Camera access was blocked. Allow it in the browser\'s site settings, then press Start again.':e.name==='NotFoundError'?'No camera was found on this device.':e.name==='NotReadableError'?'Another app is using the camera. Close it and try again.':e.message||'The camera could not start.'}
+function shut(){st.on=false;st.run++;if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;if(video)video.pause()}
+
+$('start').onclick=async()=>{err('Starting…');try{st.data=[];st.base=null;fresh(0);await openCam();begin();await loadMesh();err('')}catch(e){shut();$('live').hidden=true;$('intro').hidden=false;err(explain(e))}};
+$('file').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;err('Loading…');try{st.data=[];st.base=null;fresh(0);st.gain=[1,1,1];const u=URL.createObjectURL(f);
+ if(f.type.startsWith('image')){const i=new Image;i.src=u;await i.decode();const k=Math.min(1,1600/Math.max(i.width,i.height)),c=mk(Math.round(i.width*k),Math.round(i.height*k));c.getContext('2d').drawImage(i,0,0,c.width,c.height);src=c;st.photo=true;URL.revokeObjectURL(u)}
+ else{const v=document.createElement('video');v.muted=v.loop=v.playsInline=true;v.src=u;await v.play();video=src=v;st.photo=false}
+ size();st.face='file';begin();$('flip').hidden=true;await loadMesh();err('')}catch(x){shut();$('live').hidden=true;$('intro').hidden=false;err('That file could not be read. Try a JPG or MP4. '+(x.message||''))}};
+$('skip').onclick=()=>next();$('stop').onclick=()=>finish();
+$('mode').onclick=()=>{st.mode=(st.mode+1)%3;keyText()};
+$('light').onclick=e=>{const b=document.body.classList.toggle('lit');e.target.setAttribute('aria-pressed',b)};
+$('voice').onclick=e=>{st.voice=!st.voice;e.target.setAttribute('aria-pressed',st.voice);if(!st.voice&&window.speechSynthesis)speechSynthesis.cancel()};
+$('flip').onclick=async()=>{const o=st.face;st.face=o==='user'?'environment':'user';try{await openCam()}catch(e){st.face=o;try{await openCam()}catch(x){shut();$('live').hidden=true;$('intro').hidden=false;err(explain(x))}}};
+$('wht').onclick=()=>{st.pick=true;coach('Hold white paper by your mouth, then tap the paper on screen',true)};
+view.onclick=e=>{if(!st.pick)return;const r=view.getBoundingClientRect(),k=Math.min(r.width/W,r.height/H);let x=(e.clientX-r.left-(r.width-W*k)/2)/k,y=(e.clientY-r.top-(r.height-H*k)/2)/k;if(x<0||y<0||x>=W||y>=H)return;if(st.face==='user')x=W-x;
+ const c=mk(16,16),g=c.getContext('2d');g.drawImage(src,x-16,y-16,32,32,0,0,16,16);const d=g.getImageData(0,0,16,16).data,m=[0,1,2].map(k=>{let s=0;for(let i=k;i<d.length;i+=4)s+=lin[d[i]];return s/256});
+ const hi=Math.max(...m),lo=Math.min(...m);st.pick=false;if(lo<.12||hi>.98||hi/lo>2.6){coach('That spot did not read as white paper. Try again in better light',true);return}
+ st.gain=m.map(v=>m[1]/v);$('wht').setAttribute('aria-pressed',true);st.data=[];fresh(0);coach('White set. Starting again from the front',true)};
+function keyText(){$('mode').textContent='Show: '+MODES[st.mode];$('key').textContent=['Color map: orange is yellower than the rest of your own teeth, blue is less yellow. Rings mark dark spots.','Outline: the teeth the tracker can see. Rings mark dark spots.','Zones: each number is yellowness (b*). Higher is yellower.'][st.mode]}
+
+// Rectified mouth view: corners level and a fixed distance apart, so frames line up.
+function geom(lm){const P=i=>[lm[i].x*W,lm[i].y*H],a=P(78),b=P(308),t=P(13),o=P(14),w=Math.hypot(b[0]-a[0],b[1]-a[1])||1,an=Math.atan2(b[1]-a[1],b[0]-a[0]);
+ let poly=[...UP,...LO].map(P);const k=300/w,c=Math.cos(an),s=Math.sin(an),cx=(a[0]+b[0])/2,cy=(a[1]+b[1])/2;
+ const rot=([x,y])=>[((x-cx)*c+(y-cy)*s)*k,(-(x-cx)*s+(y-cy)*c)*k];let q=poly.map(rot),ys=q.map(p=>p[1]),mid=(Math.min(...ys)+Math.max(...ys))/2;
+ q=q.map(p=>[p[0]+RW/2,p[1]-mid+RH/2]);
+ const m=new DOMMatrix([c*k,-s*k,s*k,c*k,RW/2-(cx*c+cy*s)*k,RH/2-mid-(-cx*s+cy*c)*k]);
+ const Z=i=>[lm[i].x*W,lm[i].y*H,lm[i].z*W],R=Z(234),L=Z(454),F=Z(10),C=Z(152),D=57.3;
+ return{w,c:[(t[0]+o[0])/2,(t[1]+o[1])/2],q,m,yaw:Math.atan2(L[2]-R[2],Math.hypot(L[0]-R[0],L[1]-R[1]))*D,pitch:Math.atan2(F[2]-C[2],Math.hypot(C[1]-F[1],C[0]-F[0]))*D,open:(Math.max(...ys)-Math.min(...ys))/300}}
+
+const Lb=new Float32Array(RW*RH),Aa=new Float32Array(RW*RH),Bb=new Float32Array(RW*RH),M=new Uint8Array(RW*RH),IN=new Uint8Array(RW*RH);
+function analyze(g){rx.setTransform(1,0,0,1,0,0);rx.fillStyle='#000';rx.fillRect(0,0,RW,RH);rx.setTransform(g.m);rx.drawImage(src,0,0,W,H);
+ px.clearRect(0,0,RW,RH);px.beginPath();g.q.forEach((p,i)=>i?px.lineTo(...p):px.moveTo(...p));px.closePath();px.fillStyle='#fff';px.fill();px.globalCompositeOperation='destination-out';px.lineWidth=5;px.stroke();px.globalCompositeOperation='source-over';
+ const d=rx.getImageData(0,0,RW,RH).data,pm=px.getImageData(0,0,RW,RH).data,G=st.gain,n=RW*RH;let hist=new Uint32Array(101),tot=0,clip=0,skin=[];
+ for(let i=0,j=0;i<n;i++,j+=4){IN[i]=pm[j+3]>127?1:0;M[i]=0;if(!IN[i]){if(i%37===0)skin.push(.2126*lin[d[j]]+.7152*lin[d[j+1]]+.0722*lin[d[j+2]]);Lb[i]=0;continue}
+  const r=lin[d[j]]*G[0],q=lin[d[j+1]]*G[1],b=lin[d[j+2]]*G[2],X=f3((.4124*r+.3576*q+.1805*b)/.9505),Y=f3(.2126*r+.7152*q+.0722*b),Z=f3((.0193*r+.1192*q+.9505*b)/1.089);
+  Lb[i]=116*Y-16;Aa[i]=500*(X-Y);Bb[i]=200*(Y-Z);hist[Math.max(0,Math.min(100,Lb[i]|0))]++;tot++;if(Math.min(d[j],d[j+1],d[j+2])>=250)clip++}
+ const o={tot,light:116*f3(med(skin))-16,clip:clip/(tot||1),cover:0,zones:[],spots:[],sharp:0,side:0};if(tot<800)return o;
+ let c=0,p95=100;while(p95>0&&(c+=hist[p95])<tot*.05)p95--;const dark=p95*.5;
+ const ah=new Uint32Array(80),A0=v=>Math.max(0,Math.min(79,(v+10)|0));let an=0,as=0;for(let i=0;i<n;i++)if(IN[i]&&Lb[i]>dark){const k=A0(Aa[i]);ah[k]++;an++;as+=k}
+ let w0=0,s0=0,best=-1,th=79,m0=0,m1=0;for(let k=0;k<80;k++){w0+=ah[k];s0+=k*ah[k];const w1=an-w0;if(!w0||!w1)continue;const a=s0/w0,b=(as-s0)/w1,v=w0*w1*(a-b)**2;if(v>best){best=v;th=k;m0=a;m1=b}}
+ if(m1-m0<7){th=(as/an-10)<17?79:-1}
+ for(let i=0;i<n;i++)if(IN[i]&&Lb[i]>dark&&A0(Aa[i])<=th)M[i]=1;
+ const bm=[];for(let i=0;i<n;i+=3)if(M[i])bm.push(Bb[i]);const bc=med(bm)-9;for(let i=0;i<n;i++)if(M[i]&&Bb[i]<bc&&Lb[i]>p95*.7)M[i]=0; // drop wet highlights on gums
+ const T=M.slice();for(let y=1;y<RH-1;y++)for(let x=1;x<RW-1;x++){const i=y*RW+x;if(!IN[i])continue;let s=0;for(let a=-1;a<2;a++)for(let b=-1;b<2;b++)s+=T[i+a*RW+b];M[i]=s>4?1:0}
+ let tn=0,le=0;for(let i=0;i<n;i++)if(M[i]){tn++;const x=i%RW;if(x>0&&i>RW&&i<n-RW&&M[i-1]&&M[i+1]&&M[i-RW]&&M[i+RW])le+=Math.abs(4*Lb[i]-Lb[i-1]-Lb[i+1]-Lb[i-RW]-Lb[i+RW])}
+ o.cover=tn/tot;o.teeth=tn;o.sharp=le/(tn||1);
+ // Line where upper and lower teeth meet: darkest row near the middle of each column, then smoothed.
+ const bite=new Float32Array(RW).fill(NaN);for(let x=0;x<RW;x++){let a=-1,b=-1;for(let y=0;y<RH;y++)if(M[y*RW+x]){if(a<0)a=y;b=y}if(b-a<24)continue;let bl=1e9,by=0;for(let y=a+(b-a)*.35|0;y<a+(b-a)*.75;y++){const i=y*RW+x,v=(Lb[i-RW]+Lb[i]+Lb[i+RW])/3;if(v<bl){bl=v;by=y}}bite[x]=by}
+ const bs=bite.map((v,x)=>{const a=[];for(let k=-24;k<=24;k++){const u=bite[x+k];if(u===u&&u!==undefined)a.push(u)}return a.length>6?med(a):NaN});o.bite=bs;
+ const zl=Array.from({length:12},()=>({L:[],a:[],b:[],x:0,y:0,n:0,neck:[],body:[]})),all=[];
+ for(let x=30;x<330;x++){if(bs[x]!==bs[x])continue;const cI=Math.floor((x-30)/50);for(let r=0;r<2;r++){let a=-1,b=-1;const y0=r?Math.ceil(bs[x])+3:0,y1=r?RH:bs[x]-3;for(let y=y0;y<y1;y++)if(M[y*RW+x]){if(a<0)a=y;b=y}if(b-a<10)continue;
+  const z=zl[r*6+cI];for(let y=a;y<=b;y+=2){const i=y*RW+x;if(!M[i]||Lb[i]>96)continue;z.L.push(Lb[i]);z.a.push(Aa[i]);z.b.push(Bb[i]);z.x+=x;z.y+=y;z.n++;const f=r?(b-y)/(b-a):(y-a)/(b-a);if(f<.22&&f>.06)z.neck.push(Bb[i]);else if(f>.4&&f<.75)z.body.push(Bb[i]);}}}
+ o.zones=zl.map((z,i)=>z.n<150?null:{i,L:med(z.L),a:med(z.a),b:med(z.b),x:z.x/z.n,y:z.y/z.n,neck:z.neck.length>40&&z.body.length>40?med(z.neck)-med(z.body):NaN});
+ const zs=o.zones.filter(Boolean);o.b=med(zs.map(z=>z.b));o.a=med(zs.map(z=>z.a));o.L=med(zs.map(z=>z.L));
+ const sd=k=>med(zs.filter(z=>(z.i%6<3)===k).map(z=>z.L));o.side=sd(true)-sd(false)||0;
+ o.spots=spots().filter(s=>!(Math.abs(s.y-bs[Math.round(s.x)])<10));return o}
+
+// Dark blobs surrounded by tooth. Long thin shapes are gaps between teeth, so they are dropped.
+function spots(){const IW=RW+1,S=new Float64Array(IW*(RH+1)),C=new Uint32Array(IW*(RH+1));for(let y=0;y<RH;y++){let s=0,c=0;for(let x=0;x<RW;x++){const i=y*RW+x;if(M[i]){s+=Lb[i];c++}S[(y+1)*IW+x+1]=S[y*IW+x+1]+s;C[(y+1)*IW+x+1]=C[y*IW+x+1]+c}}
+ const K=new Uint8Array(RW*RH),r=13,box=(A,x,y)=>{const a=Math.max(0,x-r),b=Math.min(RW,x+r+1),c=Math.max(0,y-r),d=Math.min(RH,y+r+1);return A[d*IW+b]-A[c*IW+b]-A[d*IW+a]+A[c*IW+a]};
+ for(let y=2;y<RH-2;y++)for(let x=2;x<RW-2;x++){const i=y*RW+x;if(!IN[i])continue;const c=box(C,x,y);if(c<r*r*2)continue;if(Lb[i]<box(S,x,y)/c-14)K[i]=1}
+ const out=[],q=[];for(let i=0;i<K.length;i++){if(K[i]!==1)continue;q.length=0;q.push(i);K[i]=2;let a=RW,b=0,c=RH,d=0,e=0,ok=0;for(let h=0;h<q.length;h++){const p=q[h],x=p%RW,y=p/RW|0;a=Math.min(a,x);b=Math.max(b,x);c=Math.min(c,y);d=Math.max(d,y);for(const t of[p-1,p+1,p-RW,p+RW]){if(K[t]===1){K[t]=2;q.push(t)}else if(!K[t]){e++;if(M[t])ok++}}}
+  const w=b-a+1,h=d-c+1;if(q.length>=14&&q.length<320&&Math.max(w/h,h/w)<2.1&&q.length/(w*h)>.5&&ok/e>.85)out.push({x:(a+b)/2,y:(c+d)/2,r:Math.max(w,h)/2+4})}
+ return out}
+
+function judge(g,o,mv){const s=STEPS[st.step],S=Math.min(W,H),ck=[];const add=(n,ok,t)=>ck.push({n,ok,t});
+ add('Light',o.light>38&&o.light<92,o.light<=38?'Too dark. Face a window or lamp, or turn on Screen light':'Too bright. Move back from the light');
+ const rel=g.w/S;add('Distance',st.photo?g.w>=150:rel>.24&&rel<.62,st.photo?'The mouth is too small in this picture. Use a closer photo':rel<=.24?'Come closer':'Move back a little');
+ const dx=(g.c[0]/W-.5)*(st.face==='user'?-1:1),dy=g.c[1]/H-.5;add('Centered',Math.abs(dx)<.2&&Math.abs(dy)<.3||st.photo,Math.abs(dx)>=.2?(st.face==='user'?(dx>0?'Move to your left':'Move to your right'):'Center your mouth in the picture'):dy>0?'Lower the camera a little':'Raise the camera a little');
+ const yb=g.yaw-(st.base?st.base.yaw:0),pb=g.pitch-(st.base?st.base.pitch:0);let t='';
+ if(s.yaw){const v=yb*s.yaw;t=v<14?s.t:v>42?'Too far. Turn back a little':''}else if(s.pit){const v=pb*s.pit;t=Math.abs(yb)>14?'Face forward again':v<7?s.t:v>30?'Too far. Level your head a little':''}else if(Math.abs(g.yaw)>13)t='Look straight at the camera';
+ add('Angle',!t||st.photo,t);
+ add('Teeth showing',g.open>.13&&o.cover>.3&&o.teeth>2500,g.open<=.13?'Smile wide and pull your lips back':'Show more teeth. Keep them lightly together');
+ add('No glare',o.clip<.12,'Too much glare on your teeth. Tilt slightly or soften the light');
+ add('Even light',!!(s.yaw||s.pit)||Math.abs(o.side)<16||st.photo,'One side is in shadow. Turn toward the light');
+ st.sharp=Math.max(st.sharp*.995,o.sharp);add('Steady',st.photo||mv<.035&&o.sharp>st.sharp*.55,'Hold still');return ck}
+
+let pl=null;
+function loop(run){if(!st.on||run!==st.run)return;const again=()=>{clearTimeout(rafT);rafT=setTimeout(()=>requestAnimationFrame(()=>loop(run)),st.photo?60:0)};
+ if(!st.ready||st.busy||src.readyState<2){if(src){size();if(W)draw(null,null)}return again()}
+ st.busy=true;size();mesh.send({image:src}).then(()=>{st.busy=false;if(!st.on||run!==st.run)return;const lm=st.lm;if(!lm){draw(null,null);if(!st.pick)coach(st.photo?'No face found in this picture. Use one showing more of the face':'Bring your whole face into view');$('checks').textContent='';return again()}
+  const g=geom(lm),mv=pl?Math.hypot(g.c[0]-pl[0],g.c[1]-pl[1])/g.w:1;pl=g.c;const o=analyze(g),ck=judge(g,o,mv),bad=ck.find(c=>!c.ok);
+  $('checks').innerHTML=ck.map(c=>`<span>${c.ok?'✓':'○'} ${c.n}</span>`).join('');
+  if(!st.pick){if(bad){if(st.good)st.good=Math.max(0,st.good-.25);coach(bad.t)}else{keep(g,o);coach(st.step===0&&st.good<3?'Perfect. Hold that':'Good. Hold still')}}
+  draw(g,o);const b=$('steps').children[st.step];if(b)b.firstChild.style.width=Math.min(100,st.good/N*100)+'%';
+  if(st.good>=N){if(!st.step)st.base=med2(st.data[0]);next()}again()}).catch(e=>{st.busy=false;shut();$('live').hidden=true;$('intro').hidden=false;err('The tracker stopped: '+e.message)})}
+const med2=d=>({yaw:med(d.yaw),pitch:med(d.pitch)});
+function keep(g,o){const d=st.data[st.step]||(st.data[st.step]={f:[],yaw:[],pitch:[],best:-1,hit:[]});d.f.push(o);d.yaw.push(g.yaw);d.pitch.push(g.pitch);st.good++;
+ for(const s of o.spots){const h=d.hit.find(h=>Math.hypot(h.x-s.x,h.y-s.y)<9);if(h){if(h.last!==d.f.length){h.n++;h.last=d.f.length}}else d.hit.push({...s,n:1,last:d.f.length})}
+ if(o.sharp>d.best){d.best=o.sharp;d.img=mk(RW,RH);d.img.getContext('2d').drawImage(rect,0,0);d.top=o}}
+function next(){if(st.redo||st.step>=list().length-1){st.redo=false;return finish()}fresh(st.step+1);coach(STEPS[st.step].t,true)}
+
+function paint(o){const im=ox.createImageData(RW,RH),d=im.data;for(let y=1;y<RH-1;y++)for(let x=1;x<RW-1;x++){const i=y*RW+x,j=i*4;if(!M[i])continue;const e=!(M[i-1]&&M[i+1]&&M[i-RW]&&M[i+RW]);if(e){d[j]=80;d[j+1]=240;d[j+2]=255;d[j+3]=230}else if(st.mode===0&&o.b===o.b){const v=Math.max(-1,Math.min(1,(Bb[i]-o.b)/10));if(v>0){d[j]=255;d[j+1]=110;d[j+2]=0}else{d[j]=30;d[j+1]=130;d[j+2]=255}d[j+3]=Math.abs(v)*165}}ox.putImageData(im,0,0)}
+function marks(c,o,flip,K){c.lineWidth=2.5/K;c.strokeStyle='#ff2d6f';for(const s of o.spots){c.beginPath();c.arc(s.x,s.y,s.r,0,7);c.stroke()}
+ if(st.mode===2)for(const z of o.zones)if(z){c.save();c.translate(z.x,z.y);if(flip)c.scale(-1,1);c.font='700 13px sans-serif';c.textAlign='center';c.lineWidth=3;c.strokeStyle='#2a0c18';c.strokeText(z.b.toFixed(0),0,5);c.fillStyle='#ffd23f';c.fillText(z.b.toFixed(0),0,5);c.restore()}}
+function draw(g,o){const flip=st.face==='user';vx.setTransform(flip?-1:1,0,0,1,flip?W:0,0);vx.drawImage(src,0,0,W,H);lx.setTransform(1,0,0,1,0,0);lx.fillStyle='#000';lx.fillRect(0,0,720,400);
+ if(!g||!o||!o.tot){vx.setLineDash([16,12]);vx.lineWidth=W/250;vx.strokeStyle='#ffd23f';vx.beginPath();vx.ellipse(W/2,H*.5,Math.min(W,H)*.32,Math.min(W,H)*.42,0,0,7);vx.stroke();vx.setLineDash([]);return}
+ paint(o);vx.save();vx.transform(...(m=>[m.a,m.b,m.c,m.d,m.e,m.f])(g.m.inverse()));vx.drawImage(ov,0,0);marks(vx,o,flip,g.w/300);
+ vx.beginPath();g.q.forEach((p,i)=>i?vx.lineTo(...p):vx.moveTo(...p));vx.closePath();vx.lineWidth=2;vx.strokeStyle='#ffd23f';vx.stroke();
+ const sw=30+300*(.5+.5*Math.sin(performance.now()/500));vx.clip();vx.fillStyle='#ffffff66';vx.fillRect(sw-2,0,4,RH);vx.restore();
+ vx.lineWidth=W/130;vx.strokeStyle='#ffd23f';vx.beginPath();vx.arc(g.c[0],g.c[1],g.w*.78,-Math.PI/2,-Math.PI/2+Math.PI*2*Math.min(1,st.good/N));vx.stroke();
+ const s=STEPS[st.step];if(!st.photo&&(s.yaw||s.pit)&&st.good<1){const R=g.w*.95,X=g.c[0]+(s.yaw||0)*R,Y=g.c[1]-(s.pit||0)*R*.8;vx.save();vx.translate(X,Y);vx.rotate(s.yaw?(s.yaw>0?0:Math.PI):s.pit>0?-Math.PI/2:Math.PI/2);const a=g.w*.16;vx.fillStyle='#ffd23f';vx.beginPath();vx.moveTo(a,0);vx.lineTo(-a*.6,-a);vx.lineTo(-a*.6,a);vx.fill();vx.restore()}
+ lx.setTransform(flip?-2:2,0,0,2,flip?720:0,0);lx.drawImage(rect,0,0);lx.drawImage(ov,0,0);marks(lx,o,flip,1)}
+
+const CN=['right side','right canine area','right front','left front','left canine area','left side'],zn=i=>(i<6?'upper ':'lower ')+CN[i%6];
+function finish(){shut();if(window.speechSynthesis)speechSynthesis.cancel();$('live').hidden=true;const O=$('out');O.hidden=false;const seen=st.data.map((d,i)=>d&&d.f.length>=5?{...d,i}:null).filter(Boolean);
+ if(!seen.length){O.innerHTML='<h1>Not enough clear frames</h1><p>No angle was held long enough to review. Try brighter, even light and come closer until the guide says good.</p><button class="go" id="re">Try again</button>';$('re').onclick=reset;return}
+ const F=[],Q=2.7,FL=5.4,fr=seen.find(s=>s.i===0)||seen[0],zone=d=>Array.from({length:12},(_,k)=>{const z=d.f.map(f=>f.zones[k]).filter(Boolean);return z.length<d.f.length*.5?null:{k,L:med(z.map(v=>v.L)),b:med(z.map(v=>v.b)),neck:med(z.map(v=>v.neck).filter(v=>v===v))}});
+ const Z=zone(fr).filter(Boolean),b=med(Z.map(z=>z.b)),L=med(Z.map(z=>z.L)),cal=st.gain.some(v=>v!==1);
+ const yl=Z.filter(z=>z.b-b>FL).sort((a,c)=>c.b-a.b);if(yl.length)F.push(['Some areas are yellower than the rest','Where: '+yl.map(z=>`${zn(z.k)} (+${(z.b-b).toFixed(1)})`).join(', ')+'. Canines are naturally yellower, so this is often normal. It can also be stain or uneven light.','A cleaning removes surface stain. Whitening is optional.']);
+ const nk=Z.filter(z=>z.neck>FL);if(nk.length)F.push(['Yellower near the gumline','Where: '+nk.map(z=>zn(z.k)).join(', ')+'. This could be plaque, tartar, stain, shadow, or the naturally yellower neck of the tooth.','Brush along the gumline and scan again. If it stays, ask about it at a cleaning.']);
+ for(const d of seen){d.mark=d.hit.filter(h=>h.n>=d.f.length*.6);if(d.mark.length)F.push([`${d.mark.length} dark spot${d.mark.length>1?'s':''} in the ${STEPS[d.i].n.toLowerCase()} view`,'Ringed in the picture below. It showed up in at least 60% of the frames. It could be stain, shadow, a gap, a filling or decay, and a camera can\'t tell which.','Rinse, brush and scan again. If it is still there, show a dentist.'])}
+ let old=null;try{const h=JSON.parse(localStorage.getItem('teethScans')||'[]');old=h[h.length-1];if(!st.photo&&st.face!=='file'){h.push({t:Date.now(),b,L,cal});localStorage.setItem('teethScans',JSON.stringify(h.slice(-20)))}}catch(e){}
+ const miss=list().filter((_,i)=>!seen.some(s=>s.i===i));
+ O.innerHTML=`<h1>${F.length?F.length+(F.length>1?' things':' thing')+' worth a closer look':'Nothing stood out in this scan'}</h1><p>Checked ${seen.length} of ${list().length} angle${list().length>1?'s':''}, using ${seen.reduce((a,d)=>a+d.f.length,0)} clear frames. ${F.length?'':'That does not mean there are no problems. '}This is a camera reading, not a diagnosis.</p>`+F.map(f=>`<div class="find"><h3>${f[0]}</h3><p>${f[1]}</p><p><b>What to do:</b> ${f[2]}</p></div>`).join('')+
+ `<h2>Overall color</h2><p>Yellowness (b*) <b>${b.toFixed(1)}</b>, lightness (L*) <b>${L.toFixed(1)}</b>. ${cal?'Corrected with your white paper.':'Not corrected for your lighting. Use Set white with a sheet of paper for a fairer number.'}${old&&old.b===+old.b&&!st.photo?` Last scan was ${(+old.b).toFixed(1)} on ${new Date(old.t).toLocaleDateString()}. Only compare scans made in the same light.`:''}</p>
+ <h2>What it saw</h2><div class="shots">${seen.map(d=>`<div><canvas id="c${d.i}" width="720" height="400"></canvas><b>${STEPS[d.i].n}</b><br>${st.photo||st.face==='file'?'':`<button data-r="${d.i}">Redo this angle</button>`}</div>`).join('')}</div>
+ ${miss.length?`<p style="margin-top:12px">Not captured: ${miss.map(m=>m.n.toLowerCase()).join(', ')}.</p>`:''}
+ <h2>What it can't see</h2><p>Cavities between teeth or on chewing surfaces, gum pockets, tartar behind your teeth, roots and bone. Those need an exam and X-rays. See a dentist soon for pain, swelling, bleeding gums or a loose tooth. Facial swelling with fever, or trouble breathing or swallowing, is an emergency.</p>
+ <details><summary>How it decides</summary><p style="margin-top:8px">A face tracker finds your lips. Inside them, color and brightness separate teeth from gums. Teeth are split into 12 zones and compared with your own median, not with an ideal. A color gap of about ${Q} is the published point where half of viewers find a tooth mismatch unacceptable (Paravina, 2015). This page flags yellowness gaps above ${FL}, double that, to allow for camera noise. The doubling, the 60% rule and the dark-spot cutoff (14 lightness units below nearby tooth) are design choices. They have not been clinically tested.</p></details>
+ <div class="bar" style="margin:20px 0 40px"><button class="go" id="re">Scan again</button></div>`;
+ for(const d of seen){const c=$('c'+d.i).getContext('2d'),flip=st.face==='user';c.setTransform(flip?-2:2,0,0,2,flip?720:0,0);c.drawImage(d.img,0,0);const m=st.mode;st.mode=1;marks(c,{spots:d.mark,zones:[]},flip,1);st.mode=m}
+ O.querySelectorAll('[data-r]').forEach(e=>e.onclick=async()=>{try{await openCam();fresh(+e.dataset.r);st.redo=true;begin();seen.forEach(d=>{if(d.i!==st.step)$('steps').children[d.i].firstChild.style.width='100%'});coach(STEPS[st.step].t,true)}catch(x){alertOut(explain(x))}});
+ $('re').onclick=reset;scrollTo(0,0)}
+function alertOut(t){const p=document.createElement('p');p.textContent=t;p.setAttribute('role','alert');$('out').prepend(p)}
+function reset(){$('out').hidden=true;$('intro').hidden=false;st.redo=false;if(st.face==='file')st.face='user';err('');scrollTo(0,0)}
+window.__t={st,geom,keep,analyze};
+}</script></body></html>
